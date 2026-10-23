@@ -467,6 +467,17 @@ class ZenControl:
         binding = self._wiring.get(ctrl)
         return None if binding is None else binding.event_health
 
+    def event_source_for(self, ctrl: ZenController | str) -> str | None:
+        """Source IP of the controller's latest event, or None if none was routed yet.
+
+        Differs from ctrl.host when the controller has moved: events still route
+        by MAC, but commands go to the configured host and time out.
+        """
+        if self._wiring is None:
+            return None
+        binding = self._wiring.get(ctrl)
+        return None if binding is None else binding.last_host
+
     async def _forward_discovered(self, discovered: DiscoveredController) -> None:
         await self._await_callback(
             self.ctx.callbacks.controller_discovered,
@@ -528,6 +539,8 @@ class ZenControl:
             await self._wiring.detach(name)
         self._forget_event_dispatch(name)
         self.ctx.purge_controller_entities(name)
+        # A re-added controller must rescan ECD instances, not reuse this scan.
+        self._ecd_instances_by_controller.pop(name, None)
         for ctrl in removed:
             await self.commands._invalidate_client(ctrl)
 

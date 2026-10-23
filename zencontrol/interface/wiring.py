@@ -61,6 +61,10 @@ class ZenBinding:
     def last_seen(self) -> float | None:
         return self.subscription.last_seen
 
+    @property
+    def last_host(self) -> str | None:
+        return self.subscription.last_host
+
     async def detach(self) -> None:
         await self._wiring.detach(self)
 

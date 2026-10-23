@@ -31,6 +31,8 @@ async def test_remove_controller_closes_client_and_purges_cache() -> None:
     address = ZenAddress(ctrl=ctrl_a, type=ZenAddressType.ECG, number=1)
     zen.ctx.light(address)
     assert ("ctrl-a", 1) in zen.ctx.registry.lights
+    zen._ecd_instances_by_controller["ctrl-a"] = []
+    zen._ecd_instances_by_controller["ctrl-b"] = []
 
     # Stale dispatch-tail entry must not survive remove.
     async def _noop() -> None:
@@ -49,6 +51,9 @@ async def test_remove_controller_closes_client_and_purges_cache() -> None:
     assert "ctrl-b" in zen.ctx.registry.controllers
     assert "ctrl-a" not in zen._dispatcher.tail
     assert "ctrl-b" in zen._dispatcher.tail
+    # A later re-add (e.g. HA entry reload) must rescan ECD instances.
+    assert "ctrl-a" not in zen._ecd_instances_by_controller
+    assert "ctrl-b" in zen._ecd_instances_by_controller
 
     await zen.aclose()
     assert zen._dispatcher.tail == {}
@@ -147,3 +152,45 @@ def test_add_controller_rejects_duplicate_name() -> None:
     with pytest.raises(ValueError, match="already added"):
         zen.add_controller(id=2, name="ctrl-a", label="A", host="127.0.0.1")
     assert len(zen.controllers) == 1
+
+
+@pytest.mark.asyncio
+async def test_controller_refresh_fires_profile_change_only_on_change() -> None:
+    zen = ZenControl()
+    ctrl = zen.add_controller(id=1, name="ctrl-a", label="A", host="127.0.0.1", port=5108)
+    seen: list[int] = []
+
+    async def on_profile(profile) -> None:
+        seen.append(profile.number)
+
+    zen.callbacks.profile_change = on_profile
+    zen.commands.query_current_profile_number = AsyncMock(return_value=3)  # type: ignore[method-assign]
+
+    await ctrl.refresh_state_from_controller()
+    await ctrl.refresh_state_from_controller()
+    assert seen == [3]
+    assert ctrl.profile is zen.ctx.profile(ctrl, 3)
+
+    zen.commands.query_current_profile_number = AsyncMock(return_value=None)  # type: ignore[method-assign]
+    await ctrl.refresh_state_from_controller()
+    assert seen == [3]
+
+    await zen.aclose()
+
+
+@pytest.mark.asyncio
+async def test_event_source_for_reports_binding_last_host() -> None:
+    zen = ZenControl()
+    ctrl = zen.add_controller(id=1, name="ctrl-a", label="A", host="127.0.0.1", port=5108)
+    assert zen.event_source_for(ctrl) is None
+
+    binding = MagicMock(last_host="10.0.0.99")
+    zen._wiring = MagicMock()
+    zen._wiring.get.return_value = binding
+    assert zen.event_source_for(ctrl) == "10.0.0.99"
+    assert zen.event_source_for("ctrl-a") == "10.0.0.99"
+
+    zen._wiring.get.return_value = None
+    assert zen.event_source_for(ctrl) is None
+    zen._wiring = None
+    await zen.aclose()

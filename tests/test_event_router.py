@@ -92,6 +92,8 @@ async def test_provisional_promotes_on_first_packet() -> None:
     # Subsequent packets route by MAC even if IP changes
     await receiver.handle(_event(mac=MAC_A, host="192.168.1.99", payload=b"\x02"))
     assert seen[-1] == ButtonPress(target=64, instance=2)
+    # ...and the new source is visible, so a moved controller can be followed.
+    assert sub.last_host == "192.168.1.99"
 
 
 @pytest.mark.asyncio

@@ -132,6 +132,14 @@ class ZenController(SuperZenController):
         if current_profile is not None:
             self.profile = self.ctx.profile(self, current_profile)
         return True
+    async def refresh_state_from_controller(self) -> None:
+        """Re-query the active profile; fires profile_change only if it changed."""
+        current_profile = await self.ctx.commands.query_current_profile_number(self)
+        if current_profile is None:
+            return
+        if self.profile is not None and self.profile.number == current_profile:
+            return
+        await self._handle_event(profile=current_profile)
     async def _handle_event(self, profile: int | None = None) -> None:
         if profile is not None:
             self.profile = self.ctx.profile(self, profile)
@@ -1205,8 +1213,8 @@ class ZenSystemVariable:
         new_value = await self.commands.query_system_variable(self.ctrl, self.id)
         await self._handle_event(new_value)
     
-    async def set_value(self, new_value: int) -> None:
-        """Set the value of the system variable"""
+    async def set_value(self, new_value: int) -> bool | None:
+        """Set the value of the system variable. Returns True if acknowledged, None on an error reply."""
         self._anticipated_value = new_value # If we get this value back as an event, we'll know it's from us
-        await self.commands.set_system_variable(self.ctrl, self.id, new_value)
+        return await self.commands.set_system_variable(self.ctrl, self.id, new_value)
 

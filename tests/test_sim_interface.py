@@ -112,7 +112,7 @@ async def test_system_variable_set_via_interface(live_zen):
 
     sysvars = await zen.get_system_variables(give_up_after=5)
     svar = next(v for v in sysvars if v.id == 0)
-    await svar.set_value(42)
+    assert await svar.set_value(42) is True
     assert live_sim.world.system_variables[0].value == 42
     assert await zen.commands.query_system_variable(ctrl, 0) == 42
 

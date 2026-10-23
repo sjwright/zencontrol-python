@@ -100,6 +100,7 @@ class Subscription:
     _mac: bytes | None = None
     _host: str | None = None
     _last_seen: float | None = None
+    _last_host: str | None = None
     _on_identified: IdentifiedHandler | None = None
     _on_lost: LostHandler | None = None
     _closed: bool = field(default=False, repr=False)
@@ -116,6 +117,15 @@ class Subscription:
     @property
     def last_seen(self) -> float | None:
         return self._last_seen
+
+    @property
+    def last_host(self) -> str | None:
+        """Wire source IP of the most recent routed event (None until one arrives).
+
+        Known-MAC routes match any source address, so this reveals a controller
+        that has moved (e.g. a new DHCP lease) while its configured host is stale.
+        """
+        return self._last_host
 
     @property
     def event_health(self) -> EventHealth:
@@ -613,6 +623,7 @@ class ZenEventReceiver:
                 return
 
         sub._last_seen = event.received_at
+        sub._last_host = event.host
         if sub._health is not EventHealth.DETACHED:
             sub._health = EventHealth.RECEIVING
 
