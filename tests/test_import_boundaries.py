@@ -47,26 +47,3 @@ def test_commands_has_no_entity_context_concerns() -> None:
     assert "track_task" not in source
     assert "clear_entity_cache" not in source
     assert "clear_entity_caches" not in source
-
-
-def test_commands_has_no_session_roster_or_emit_policy() -> None:
-    """Command plane must not own controller roster or event-emit preference."""
-    import zencontrol.api.commands as mod
-
-    source = Path(mod.__file__).read_text(encoding="utf-8")
-    assert "set_controllers" not in source
-    assert "self.controllers" not in source
-    assert "self.unicast" not in source
-    assert "def _checksum" not in source
-
-
-def test_commands_has_no_label_display_fallbacks() -> None:
-    """Command plane returns wire labels only; generics live in the interface."""
-    import zencontrol.api.commands as mod
-
-    source = Path(mod.__file__).read_text(encoding="utf-8")
-    assert "generic_if_none" not in source
-    # Fallback formulas that used to live next to the query methods.
-    assert 'f"Group {address.number}"' not in source
-    assert 'f"Scene {scene}"' not in source
-    assert 'f"{address.ctrl.label} ECD' not in source

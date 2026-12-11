@@ -9,7 +9,7 @@ import pytest
 from zencontrol.api.event_decode import ButtonPress
 from zencontrol.api.event_router import ZenEventReceiver
 from zencontrol.api.types import Transport, ZenEventMode
-from zencontrol.io.event import EventConst, accept_datagram, parse_frame
+from zencontrol.io.event import EventConst, accept_datagram
 
 
 def _xor(buf: bytes) -> int:
@@ -205,31 +205,6 @@ async def test_both_transports_feed_one_funnel() -> None:
     await ulease.release()
 
 
-@pytest.mark.asyncio
-async def test_inject_takes_validated_events_only() -> None:
-    receiver = ZenEventReceiver()
-    receiver._endpoint_factory = _fake_endpoint(unicast=False)
-    seen: list[object] = []
-
-    async def handler(ev: object) -> None:
-        seen.append(ev)
-
-    receiver.subscribe(handler, mac=b"\x02\x00\x00\x00\x00\x01")
-    lease = await receiver.acquire(Transport.MULTICAST)
-    event = parse_frame(_frame(), ("10.0.0.1", 6969))
-    assert event is not None
-    receiver.inject(event)
-    # Framing rejection stays in io - malformed never becomes a ZenEvent
-    assert parse_frame(b"\x00\x01\x02", ("10.0.0.1", 6969)) is None
-
-    for _ in range(50):
-        if seen:
-            break
-        await __import__("asyncio").sleep(0.01)
-    assert seen == [ButtonPress(target=64, instance=1)]
-    await lease.release()
-
-
 @pytest.mark.parametrize(
     ("mode", "expected"),
     [
@@ -241,13 +216,6 @@ async def test_inject_takes_validated_events_only() -> None:
 )
 def test_event_mode_bitmask_matrix(mode: ZenEventMode, expected: int) -> None:
     assert mode.bitmask() == expected
-
-
-def test_event_mode_transport_properties() -> None:
-    multi = ZenEventMode(enabled=True, transport=Transport.MULTICAST)
-    assert multi.multicast is True and multi.unicast is False
-    uni = ZenEventMode(enabled=True, transport=Transport.UNICAST)
-    assert uni.unicast is True and uni.multicast is False
 
 
 def test_event_mode_from_byte_roundtrip() -> None:

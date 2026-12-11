@@ -189,6 +189,10 @@ class ZenClient:
                 try:
                     req.timestamp = time.time()
                     transport.sendto(wire)
+                except OSError as e:
+                    self.logger.debug(f"Send failed (attempt {i + 1}): {e}")
+                    self._mark_disconnected(e)
+                    return ZenResponse(ZenResponseType.TIMEOUT, request=req)
                 except Exception as e:
                     self.logger.debug(f"Send failed (attempt {i + 1}): {e}")
                 # asyncio.wait does not cancel fut on timeout (unlike wait_for)

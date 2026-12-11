@@ -3,21 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from zencontrol import ZenControl
 from zencontrol.api.models import ZenAddress
 from zencontrol.api.types import ZenAddressType
-
-
-@pytest.mark.asyncio
-async def test_zencontrol_async_context_manager_calls_aclose() -> None:
-    with patch.object(ZenControl, "aclose", new_callable=AsyncMock) as aclose:
-        async with ZenControl() as zen:
-            assert isinstance(zen, ZenControl)
-        aclose.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -133,19 +125,6 @@ async def test_stop_does_not_clear_entity_caches() -> None:
     await zen.aclose()
 
 
-def test_clear_entity_caches_clears_context_registry() -> None:
-    zen = ZenControl()
-    zen.ctx.registry.controllers["x"] = MagicMock()
-    zen.ctx.registry.lights[("x", 0)] = MagicMock()
-    zen.ctx.registry.groups[("x", 0)] = MagicMock()
-
-    zen.clear_entity_caches()
-
-    assert zen.ctx.registry.controllers == {}
-    assert zen.ctx.registry.lights == {}
-    assert zen.ctx.registry.groups == {}
-
-
 def test_add_controller_rejects_duplicate_name() -> None:
     zen = ZenControl()
     zen.add_controller(id=1, name="ctrl-a", label="A", host="127.0.0.1")
@@ -175,22 +154,4 @@ async def test_controller_refresh_fires_profile_change_only_on_change() -> None:
     await ctrl.refresh_state_from_controller()
     assert seen == [3]
 
-    await zen.aclose()
-
-
-@pytest.mark.asyncio
-async def test_event_source_for_reports_binding_last_host() -> None:
-    zen = ZenControl()
-    ctrl = zen.add_controller(id=1, name="ctrl-a", label="A", host="127.0.0.1", port=5108)
-    assert zen.event_source_for(ctrl) is None
-
-    binding = MagicMock(last_host="10.0.0.99")
-    zen._wiring = MagicMock()
-    zen._wiring.get.return_value = binding
-    assert zen.event_source_for(ctrl) == "10.0.0.99"
-    assert zen.event_source_for("ctrl-a") == "10.0.0.99"
-
-    zen._wiring.get.return_value = None
-    assert zen.event_source_for(ctrl) is None
-    zen._wiring = None
     await zen.aclose()

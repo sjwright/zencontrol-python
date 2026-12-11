@@ -169,13 +169,16 @@ class ZenEventWiring:
 
         self._bindings.pop(name, None)
         try:
-            await self._commands.tpi_event_emit(
-                binding.ctrl,
-                ZenEventMode(
-                    enabled=False,
-                    filtering=binding.mode.filtering,
-                    transport=binding.mode.transport,
+            await asyncio.wait_for(
+                self._commands.tpi_event_emit(
+                    binding.ctrl,
+                    ZenEventMode(
+                        enabled=False,
+                        filtering=binding.mode.filtering,
+                        transport=binding.mode.transport,
+                    ),
                 ),
+                timeout=1.0,
             )
         except Exception as err:
             self.logger.debug("Detach: failed to disable events on %s: %s", name, err)
@@ -210,7 +213,7 @@ class ZenEventWiring:
 
     async def rearm_all(self) -> None:
         """Replay stored modes after the receiver restores leased endpoints."""
-        for binding in list(self._bindings.values()):
+        async def _rearm_one(binding: ZenBinding) -> None:
             try:
                 await self._configure_event_delivery(binding.ctrl, binding.lease, binding.mode)
             except Exception as err:
@@ -220,6 +223,9 @@ class ZenEventWiring:
                     err,
                     exc_info=True,
                 )
+
+        if self._bindings:
+            await asyncio.gather(*(_rearm_one(b) for b in list(self._bindings.values())))
         if callable(self.on_resync):
             try:
                 await self.on_resync()

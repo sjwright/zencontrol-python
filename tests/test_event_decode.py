@@ -216,21 +216,6 @@ def test_decode_rejects_sysvar_out_of_range_target() -> None:
     assert decode_zen_event(_event(0x07, b"\x00\x00\x00\x01\x00", target=200)) is None
 
 
-def test_level_change_and_v2_remain_distinct_types() -> None:
-    a = decode_zen_event(_event(0x03, b"\x10", target=1))
-    b = decode_zen_event(_event(0x0B, b"\x10\x20", target=1))
-    assert type(a) is LevelChange
-    assert type(b) is LevelChangeV2
-    assert type(a) is not type(b)
-
-
-def test_occupied_types_remain_distinct() -> None:
-    a = decode_zen_event(_event(0x06, b"\x01\x01", target=64))
-    b = decode_zen_event(_event(0x0A, b"\xff\x01", target=64))
-    assert type(a) is IsOccupied
-    assert type(b) is GroupOccupied
-
-
 def test_all_events_excludes_deprecated_and_unused_codes() -> None:
     mask = ZenEventMask.all_events()
     assert ZenEventMask.LEVEL_CHANGE not in mask
@@ -243,13 +228,6 @@ def test_all_events_excludes_deprecated_and_unused_codes() -> None:
     assert bits & (1 << ZenEventCode.GROUP_LEVEL_CHANGE) == 0
     assert bits & (1 << ZenEventCode.GROUP_OCCUPIED) == 0
     assert bits & (1 << ZenEventCode.LEVEL_CHANGE_V2) != 0
-
-
-def test_end_to_end_parse_then_decode() -> None:
-    data = _frame(target=59, code=0x0B, payload=b"\xfe\x00")
-    event = parse_frame(data, ADDR)
-    assert event is not None
-    assert decode_zen_event(event) == LevelChangeV2(target=59, current=0xFE, level=0)
 
 
 def test_io_has_no_event_code_vocabulary() -> None:

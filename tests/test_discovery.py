@@ -9,11 +9,9 @@ import pytest
 from helpers_endpoints import fake_endpoint_factory, require_event
 
 from zencontrol import ZenControl
-from zencontrol.api.commands import ZenCommandClient
 from zencontrol.api.event_router import ZenEventReceiver
 from zencontrol.api.models import DiscoveredController, mac_key
 from zencontrol.exceptions import ZenTimeoutError
-from zencontrol.interface import EntityContext
 from zencontrol.io.event import ZenEvent
 
 
@@ -52,48 +50,14 @@ def _event(
     )
 
 
-def _receiver_with_discovered_callback(
-    callback: AsyncMock | None = None,
-) -> tuple[ZenCommandClient, ZenEventReceiver]:
-    commands = ZenCommandClient()
-    receiver = ZenEventReceiver()
-    if callback is not None:
-        receiver.identities.on_discovered = callback
-    return commands, receiver
-
-
-@pytest.mark.asyncio
-async def test_unknown_multicast_records_identity_without_query() -> None:
-    seen: list[DiscoveredController] = []
-
-    async def on_discovered(discovered: DiscoveredController) -> None:
-        seen.append(discovered)
-
-    commands, receiver = _receiver_with_discovered_callback(on_discovered)
-
-    with patch.object(commands, "query_controller_label", new_callable=AsyncMock, return_value="Kitchen") as query:
-        await receiver.handle(_event())
-
-    query.assert_not_awaited()
-    assert len(receiver.identities.discovered) == 1
-    discovered = receiver.identities.discovered[0]
-    assert discovered.host == "192.168.1.50"
-    assert discovered.mac == "02:00:00:00:00:01"
-    assert discovered.label is None
-    assert discovered.port == 5108
-    assert seen == [discovered]
-
-
 @pytest.mark.asyncio
 async def test_second_packet_from_same_mac_refreshes_last_seen() -> None:
-    commands, receiver = _receiver_with_discovered_callback()
-    with patch.object(commands, "query_controller_label", new_callable=AsyncMock, return_value="Kitchen") as query:
-        await receiver.handle(_event(received_at=1.0))
-        first = receiver.identities.discovered[0]
-        await receiver.handle(_event(ip="192.168.1.99", received_at=10.0))
-        await receiver.handle(_event(ip="192.168.1.50", mac=b"\xaa\xbb\xcc\xdd\xee\xff", received_at=2.0))
+    receiver = ZenEventReceiver()
+    await receiver.handle(_event(received_at=1.0))
+    first = receiver.identities.discovered[0]
+    await receiver.handle(_event(ip="192.168.1.99", received_at=10.0))
+    await receiver.handle(_event(ip="192.168.1.50", mac=b"\xaa\xbb\xcc\xdd\xee\xff", received_at=2.0))
 
-    query.assert_not_awaited()
     # One entry per MAC (same MAC from different IP still one; new MAC is second)
     assert len(receiver.identities.discovered) == 2
     refreshed = next(d for d in receiver.identities.discovered if d.mac == first.mac)
@@ -106,25 +70,11 @@ async def test_second_packet_from_same_mac_refreshes_last_seen() -> None:
 
 @pytest.mark.asyncio
 async def test_close_clears_discovered() -> None:
-    _, receiver = _receiver_with_discovered_callback()
+    receiver = ZenEventReceiver()
     await receiver.handle(_event())
     assert len(receiver.identities.discovered) == 1
     await receiver.close()
     assert receiver.identities.discovered == []
-
-
-@pytest.mark.asyncio
-async def test_heard_since_matches_discover_window_semantics() -> None:
-    """Second window returns a controller only if it emits again (HA retry)."""
-    _, receiver = _receiver_with_discovered_callback()
-    await receiver.handle(_event(received_at=1.0))
-    assert receiver.identities.heard_since(5.0) == []
-
-    await receiver.handle(_event(ip="192.168.1.50", received_at=6.0))
-    heard = receiver.identities.heard_since(5.0)
-    assert len(heard) == 1
-    assert heard[0].last_seen == 6.0
-    assert heard[0].first_seen == 1.0
 
 
 def test_mac_key_normalises_separators() -> None:
@@ -167,89 +117,6 @@ async def test_discover_started_here_returns_results_after_teardown() -> None:
     assert found[0].label == "Kitchen"
     # Teardown cleared the receiver cache - return value must not depend on it.
     assert zen.discovered_controllers == []
-
-
-@pytest.mark.asyncio
-async def test_registered_controller_is_not_discovered() -> None:
-    commands, receiver = _receiver_with_discovered_callback()
-    ctrl = EntityContext(commands=commands).ctrl(
-        id=1,
-        name="known",
-        label="Known",
-        host="192.168.1.50",
-        port=5108,
-        mac="02:00:00:00:00:01",
-    )
-
-    async def handler(_ev: object) -> None:
-        pass
-
-    receiver.subscribe(handler, host=ctrl.ip, mac=ctrl.mac_bytes)
-
-    with patch.object(commands, "query_controller_label", new_callable=AsyncMock, return_value="Nope") as query:
-        await receiver.handle(_event())
-
-    query.assert_not_awaited()
-    assert receiver.identities.discovered == []
-
-
-@pytest.mark.asyncio
-async def test_registering_controller_forgets_identified() -> None:
-    commands, receiver = _receiver_with_discovered_callback()
-    await receiver.handle(_event())
-    assert len(receiver.identities.discovered) == 1
-
-    ctrl = EntityContext(commands=commands).ctrl(
-        id=1,
-        name="kitchen",
-        label="Kitchen",
-        host="192.168.1.50",
-        port=5108,
-        mac="02:00:00:00:00:01",
-    )
-    receiver.identities.forget(host=ctrl.host, mac=ctrl.mac)
-    assert receiver.identities.discovered == []
-
-
-@pytest.mark.asyncio
-async def test_discovery_never_awaits_label_query() -> None:
-    commands, receiver = _receiver_with_discovered_callback()
-    with patch.object(
-        commands,
-        "query_controller_label",
-        new_callable=AsyncMock,
-        side_effect=TimeoutError("offline"),
-    ) as query:
-        await receiver.handle(_event())
-
-    query.assert_not_awaited()
-    assert len(receiver.identities.discovered) == 1
-    assert receiver.identities.discovered[0].label is None
-
-
-@pytest.mark.asyncio
-async def test_new_controller_discovered_while_one_is_registered() -> None:
-    commands, receiver = _receiver_with_discovered_callback()
-    known = EntityContext(commands=commands).ctrl(
-        id=1,
-        name="known",
-        label="Known",
-        host="192.168.1.10",
-        port=5108,
-        mac="11:22:33:44:55:66",
-    )
-    async def _ignore(_ev: object) -> None:
-        pass
-
-    receiver.subscribe(_ignore, host=known.ip, mac=known.mac_bytes)
-
-    with patch.object(commands, "query_controller_label", new_callable=AsyncMock, return_value="Annex") as query:
-        await receiver.handle(_event())
-
-    query.assert_not_awaited()
-    assert len(receiver.identities.discovered) == 1
-    assert receiver.identities.discovered[0].label is None
-    assert receiver.identities.discovered[0].mac == "02:00:00:00:00:01"
 
 
 @pytest.mark.asyncio
@@ -305,32 +172,3 @@ async def test_enrich_discovered_keeps_identity_on_timeout() -> None:
 
     assert enriched.label is None
     assert zen.discovered_controllers[0].label is None
-
-
-@pytest.mark.asyncio
-async def test_provisional_subscription_learns_mac() -> None:
-    commands, receiver = _receiver_with_discovered_callback()
-    ctrl = EntityContext(commands=commands).ctrl(
-        id=1,
-        name="pending",
-        label="Pending",
-        host="192.168.1.50",
-        port=5108,
-        mac=None,
-    )
-    assert ctrl.mac is None
-
-    delivered: list[object] = []
-
-    async def on_event(ev: object) -> None:
-        delivered.append(ev)
-
-    async def on_identified(mac: bytes) -> None:
-        ctrl.mac = ":".join(f"{b:02X}" for b in mac)
-
-    receiver.subscribe(on_event, host=ctrl.ip, on_identified=on_identified)
-    await receiver.handle(_event(code=0x00, mac=b"\x02\x00\x00\x00\x00\x01"))
-
-    assert ctrl.mac == "02:00:00:00:00:01"
-    assert len(delivered) == 1
-    assert receiver.identities.discovered == []

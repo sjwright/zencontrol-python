@@ -6,6 +6,7 @@ class ClientConst:
 
     COMMAND_MAGIC = 0x04
     DEFAULT_TIMEOUT = 1.5
+    CONNECT_TIMEOUT = 5.0
     MIN_TIMEOUT = 0.01
     MAX_TIMEOUT = 10.0
     # UDP datagram retries (lost packets / brief network blips); separate from QUEUE_FAILURE

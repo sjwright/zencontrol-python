@@ -123,12 +123,20 @@ class ZenController(SuperZenController):
         return f"ZenController<{self.name}>"
     async def interview(self) -> bool:
         commands = self.ctx.commands
-        if self.label is None or self.label == "":
-            queried = await commands.query_controller_label(self)
+        need_label = self.label is None or self.label == ""
+        if need_label:
+            queried, self.version, current_profile = await asyncio.gather(
+                commands.query_controller_label(self),
+                commands.query_controller_version_number(self),
+                commands.query_current_profile_number(self),
+            )
             if queried is not None:
                 self.label = queried
-        self.version = await commands.query_controller_version_number(self)
-        current_profile = await commands.query_current_profile_number(self)
+        else:
+            self.version, current_profile = await asyncio.gather(
+                commands.query_controller_version_number(self),
+                commands.query_current_profile_number(self),
+            )
         if current_profile is not None:
             self.profile = self.ctx.profile(self, current_profile)
         return True
@@ -237,13 +245,19 @@ class ZenControlGear:
         return False
 
     async def refresh_state_from_controller(self) -> None:
-        refreshed_level = await self.commands.dali_query_level(self.address)
-        refreshed_colour = None
-        refreshed_scene = None
-        if await self.commands.dali_query_last_scene_is_current(self.address):
-            refreshed_scene = await self.commands.dali_query_last_scene(self.address)
+        refreshed_colour: ZenColour | None = None
         if self._should_query_colour():
-            refreshed_colour = await self.commands.query_dali_colour(self.address)
+            refreshed_level, scene_current, refreshed_colour = await asyncio.gather(
+                self.commands.dali_query_level(self.address),
+                self.commands.dali_query_last_scene_is_current(self.address),
+                self.commands.query_dali_colour(self.address),
+            )
+        else:
+            refreshed_level, scene_current = await asyncio.gather(
+                self.commands.dali_query_level(self.address),
+                self.commands.dali_query_last_scene_is_current(self.address),
+            )
+        refreshed_scene = await self.commands.dali_query_last_scene(self.address) if scene_current else None
 
         # Mimic incoming events when the controller reports last scene / level / colour.
         if refreshed_level is not None:
@@ -480,7 +494,8 @@ class ZenLight(ZenControlGear):
             
             # Scenes
             self._scene_levels = await self.commands.query_scene_levels_by_address(self.address)
-            self._scene_colours = await self.commands.query_scene_colours_by_address(self.address)
+            if self._should_query_colour():
+                self._scene_colours = await self.commands.query_scene_colours_by_address(self.address)
 
             # Groups
             groups = await self.commands.query_group_membership_by_address(self.address)
@@ -793,10 +808,11 @@ class ZenBlind(ZenControlGear):
         await self._notify_state_changed()
 
     async def refresh_state_from_controller(self) -> None:
-        refreshed_level = await self.commands.dali_query_level(self.address)
-        refreshed_scene = None
-        if await self.commands.dali_query_last_scene_is_current(self.address):
-            refreshed_scene = await self.commands.dali_query_last_scene(self.address)
+        refreshed_level, scene_current = await asyncio.gather(
+            self.commands.dali_query_level(self.address),
+            self.commands.dali_query_last_scene_is_current(self.address),
+        )
+        refreshed_scene = await self.commands.dali_query_last_scene(self.address) if scene_current else None
         # None from query is failure/MASK collapse - do not clear a known position.
         if refreshed_level is not None:
             await self._handle_level_changed(refreshed_level)
@@ -954,7 +970,7 @@ class ZenButton(ZenControlDeviceInstance):
 
     def _reset(self) -> None:
         super()._reset()
-        self.last_press_time = time.time()
+        self.last_press_time = time.monotonic()
         self.long_press_count = 0
 
     def interview_serialize(self) -> str:
@@ -976,13 +992,14 @@ class ZenButton(ZenControlDeviceInstance):
             if callable(self.ctx.callbacks.button_press):
                 await self.ctx.callbacks.button_press(button=self)
         else:
-            seconds_since_last_press = time.time() - self.last_press_time
+            now = time.monotonic()
+            seconds_since_last_press = now - self.last_press_time
             # if there's been less than 500 msec between the last hold message, increment the hold count
             if seconds_since_last_press < 0.5:
                 self.long_press_count += 1
             else:
                 self.long_press_count = 0
-            self.last_press_time = time.time()
+            self.last_press_time = now
             # if the hold count is exactly Const.LONG_PRESS_COUNT, call the long press callback
             if self.long_press_count == Const.LONG_PRESS_COUNT:
                 if callable(self.ctx.callbacks.button_long_press):

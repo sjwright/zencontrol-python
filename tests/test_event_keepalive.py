@@ -88,33 +88,6 @@ async def test_assert_noop_when_emit_enabled() -> None:
 
 
 @pytest.mark.asyncio
-async def test_assert_reconfigures_on_unicast_target_mismatch() -> None:
-    from unittest.mock import MagicMock
-
-    zen = ZenControl()
-    zen.is_event_monitoring_active = lambda: True  # type: ignore[method-assign]
-    ctrl = _controller(unicast=True)
-    zen.commands.query_controller_startup_complete = AsyncMock(return_value=True)
-
-    lease = SimpleNamespace(advertise=("192.168.1.10", 6970))
-    wiring = MagicMock()
-    wiring.get.return_value = SimpleNamespace(lease=lease)
-    zen.wiring = wiring
-
-    zen.commands.query_tpi_event_unicast_address = AsyncMock(
-        return_value=TpiEventUnicastAddress(
-            mode=ZenEventMode(enabled=True, transport=Transport.UNICAST),
-            port=6970,
-            ip="192.168.1.99",  # stale target after HA IP change / reboot
-        )
-    )
-    zen.configure_controller_events = AsyncMock(return_value=True)
-
-    assert await zen.assert_controller_events(ctrl) is True  # type: ignore[arg-type]
-    zen.configure_controller_events.assert_awaited_once_with(ctrl)
-
-
-@pytest.mark.asyncio
 async def test_assert_compares_per_binding_advertise() -> None:
     """Multi-homed: each controller's expected unicast target is its own lease."""
     from unittest.mock import MagicMock

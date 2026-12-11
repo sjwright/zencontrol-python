@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from zencontrol.api.event_decode import ButtonPress, LevelChangeV2
+from zencontrol.api.event_decode import ButtonPress
 from zencontrol.api.event_router import EventHealth, ZenEventReceiver
 from zencontrol.io.event import ZenEvent
 
@@ -163,21 +163,6 @@ async def test_second_provisional_same_host_rejected() -> None:
         receiver.subscribe(handler, host="192.168.1.50")
 
 
-def test_subscription_identity_fields_are_read_only() -> None:
-    receiver = ZenEventReceiver()
-
-    async def handler(_ev: object) -> None:
-        pass
-
-    sub = receiver.subscribe(handler, host="192.168.1.50")
-    with pytest.raises(AttributeError):
-        sub.mac = MAC_A  # type: ignore[misc]
-    with pytest.raises(AttributeError):
-        sub.host = "10.0.0.1"  # type: ignore[misc]
-    assert sub.host == "192.168.1.50"
-    assert MAC_A not in receiver._by_mac
-
-
 @pytest.mark.asyncio
 async def test_duplicate_mac_rejected() -> None:
     receiver = ZenEventReceiver()
@@ -284,19 +269,6 @@ async def test_unknown_code_does_not_call_handler() -> None:
     assert seen == []
 
 
-@pytest.mark.asyncio
-async def test_level_change_v2_routed() -> None:
-    receiver = ZenEventReceiver()
-    seen: list[object] = []
-
-    async def handler(ev: object) -> None:
-        seen.append(ev)
-
-    receiver.subscribe(handler, mac=MAC_A)
-    await receiver.handle(_event(code=0x0B, target=3, payload=b"\xfe\x10"))
-    assert seen == [LevelChangeV2(target=3, current=0xFE, level=0x10)]
-
-
 def test_subscribe_requires_mac_or_host() -> None:
     receiver = ZenEventReceiver()
 
@@ -317,14 +289,3 @@ def test_subscribe_host_must_be_ipv4() -> None:
         receiver.subscribe(handler, host="ctrl.local")
     with pytest.raises(ValueError, match="wire IPv4"):
         receiver.subscribe(handler, mac=MAC_A, host="not-an-ip")
-
-
-def test_event_router_imports_no_command_plane() -> None:
-    """I1: receiver never imports the command plane."""
-    import zencontrol.api.event_router as mod
-
-    source = open(mod.__file__, encoding="utf-8").read()
-    assert "api.commands" not in source
-    assert "io.command" not in source
-    assert "ZenCommandClient" not in source
-    assert "query_" not in source

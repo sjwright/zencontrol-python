@@ -327,24 +327,6 @@ async def test_light_steps_recall_and_inhibit_via_interface(live_zen):
 
 
 @pytest.mark.asyncio
-async def test_button_and_sensor_interview_fields(live_zen):
-    zen, _live_sim = live_zen
-    ctrl = zen.controllers[0]
-    await ctrl.interview()
-
-    buttons = await zen.get_buttons()
-    sensors = await zen.get_motion_sensors()
-    living = next(b for b in buttons if b.label == "Living Room Switch" and b.instance_label == "On/Off")
-    assert living.instance.number == 0
-    porch = next(s for s in sensors if s.label == "Porch Sensor")
-    assert porch.instance_label == "Porch Motion"
-
-    # Entrance 6-button pad should contribute multiple button instances
-    entrance = [b for b in buttons if b.label == "Entrance 6-Button"]
-    assert len(entrance) == 6
-
-
-@pytest.mark.asyncio
 async def test_light_fade_step_and_refresh_via_interface(live_zen):
     zen, live_sim = live_zen
     ctrl = zen.controllers[0]

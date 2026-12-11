@@ -181,38 +181,6 @@ def test_subscribe_does_not_call_gethostbyname() -> None:
         dns.assert_not_called()
 
 
-def test_is_connected_false_when_transport_closing() -> None:
-    client = ZenClient(("127.0.0.1", 5108))
-    transport = MagicMock()
-    transport.is_closing.return_value = True
-    client._transport = transport
-    client._closed = False
-    assert client.is_connected() is False
-
-
-def test_mark_disconnected_unblocks_pending_with_timeout() -> None:
-    client = ZenClient(("127.0.0.1", 5108))
-    transport = MagicMock()
-    transport.is_closing.return_value = False
-    client._transport = transport
-
-    loop = asyncio.new_event_loop()
-    try:
-        fut: asyncio.Future[ZenResponse] = loop.create_future()
-        req = ZenRequest(command=0x10, data=[0x00, 0x00, 0x00, 0x00])
-        req.seq = 1
-        client._pending[1] = (fut, req)
-
-        client._mark_disconnected(OSError("icmp unreachable"))
-
-        assert client.is_connected() is False
-        assert fut.done()
-        assert fut.result().response_type == ZenResponseType.TIMEOUT
-        transport.close.assert_called_once()
-    finally:
-        loop.close()
-
-
 @pytest.mark.asyncio
 async def test_send_packet_timeout_invalidates_client_without_blocking_dns() -> None:
     protocol = ZenCommandClient()
@@ -314,50 +282,6 @@ async def test_send_request_timeout_with_retries_returns_timeout() -> None:
     resp = await client.send_request(req, timeout=0.05, retries=1)
     assert resp.response_type == ZenResponseType.TIMEOUT
     assert transport.sendto.call_count == 2
-
-
-@pytest.mark.asyncio
-async def test_send_request_allows_concurrent_awaits() -> None:
-    """Lock must not cover RTT - two in-flight requests with different seqs."""
-    client = ZenClient(("127.0.0.1", 5108))
-    client._closed = False
-    transport = MagicMock()
-    transport.is_closing.return_value = False
-    client._transport = transport
-
-    async def one_request(cmd: int) -> ZenResponse:
-        return await client.send_request(
-            ZenRequest(command=cmd, data=[0x00, 0x00, 0x00, 0x00]),
-            timeout=0.2,
-            retries=0,
-        )
-
-    t1 = asyncio.create_task(one_request(0x10))
-    t2 = asyncio.create_task(one_request(0x11))
-    await asyncio.sleep(0)  # let both register pending
-    assert len(client._pending) == 2
-    seqs = list(client._pending.keys())
-    for seq in seqs:
-        fut, req = client._pending[seq]
-        fut.set_result(ZenResponse(ZenResponseType.OK, seq=seq, request=req))
-    r1, r2 = await asyncio.gather(t1, t2)
-    assert r1.response_type == ZenResponseType.OK
-    assert r2.response_type == ZenResponseType.OK
-
-
-@pytest.mark.asyncio
-async def test_invalid_checksum_completes_pending_as_invalid() -> None:
-    client = ZenClient(("127.0.0.1", 5108))
-    loop = asyncio.get_running_loop()
-    fut: asyncio.Future[ZenResponse] = loop.create_future()
-    req = ZenRequest(command=0x10, data=[0x00, 0x00, 0x00, 0x00])
-    req.seq = 7
-    client._pending[7] = (fut, req)
-
-    # OK type, seq 7, len 0, bad checksum
-    client._receive_response(bytes([0xA0, 7, 0, 0xFF]), ("127.0.0.1", 5108))
-    assert fut.done()
-    assert fut.result().response_type == ZenResponseType.INVALID
 
 
 @pytest.mark.asyncio

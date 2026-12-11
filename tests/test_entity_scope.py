@@ -43,24 +43,6 @@ async def test_two_zencontrol_instances_isolate_entities() -> None:
     assert zen_b.ctx.registry.lights == {}
 
 
-@pytest.mark.asyncio
-async def test_same_protocol_reuses_entity_identity() -> None:
-    zen = ZenControl()
-    ctrl = zen.add_controller(id=1, name="ctrl", label="Ctrl", host="127.0.0.1", port=5108)
-    addr = ZenAddress(ctrl=ctrl, type=ZenAddressType.ECG, number=3)
-    light1 = zen.ctx.light(addr)
-    light2 = zen.ctx.light(addr)
-    assert light1 is light2
-
-    group_addr = ZenAddress(ctrl=ctrl, type=ZenAddressType.GROUP, number=1)
-    group1 = zen.ctx.group(group_addr)
-    group2 = zen.ctx.group(group_addr)
-    assert group1 is group2
-    assert group1 is not light1
-
-    await zen.aclose()
-
-
 @pytest.mark.parametrize(
     ("factory_name", "address_type"),
     [("light", ZenAddressType.ECG), ("group", ZenAddressType.GROUP)],

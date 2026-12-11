@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import socket
 import time
 from typing import Self
 
@@ -81,9 +82,20 @@ class ZenTcpClient:
         logger: logging.Logger | None = None,
         *,
         print_traffic: bool = False,
+        connect_timeout: float = ClientConst.CONNECT_TIMEOUT,
     ) -> Self:
         self = cls(server, logger, print_traffic=print_traffic)
-        self._reader, self._writer = await asyncio.open_connection(server[0], server[1])
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(server[0], server[1]),
+            timeout=connect_timeout,
+        )
+        self._reader, self._writer = reader, writer
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
         self._reader_task = asyncio.create_task(
             self._tcp_reader_loop(),
             name=f"zen-tcp-reader-{server[0]}:{server[1]}",

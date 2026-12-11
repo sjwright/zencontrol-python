@@ -429,7 +429,7 @@ class ZenEventReceiver:
         except asyncio.QueueFull:
             pass
         self.dropped_events += 1
-        now = time.time()
+        now = time.monotonic()
         if now - self._last_drop_log >= DROP_LOG_INTERVAL:
             self._last_drop_log = now
             self.logger.warning(

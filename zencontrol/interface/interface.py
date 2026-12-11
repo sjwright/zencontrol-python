@@ -19,9 +19,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Coroutine, Iterable, Sequence
 from typing import Any, Self
 
 from ..api import (
+    ZenAddress,
     ZenInstance,
     ZenInstanceType,
 )
@@ -87,6 +89,19 @@ def _assign_light_sub_labels(lights: list[ZenLight] | set[ZenLight]) -> None:
 
 ZenEcdEntity = ZenButton | ZenMotionSensor | ZenAbsoluteInput
 
+_DISCOVERY_CONCURRENCY = 5
+
+
+async def _gather_bounded[T](coros: Iterable[Coroutine[Any, Any, T]], limit: int = _DISCOVERY_CONCURRENCY) -> list[T]:
+    """Run coroutines with bounded concurrency."""
+    sem = asyncio.Semaphore(limit)
+
+    async def _run(coro: Coroutine[Any, Any, T]) -> T:
+        async with sem:
+            return await coro
+
+    return list(await asyncio.gather(*(_run(c) for c in coros)))
+
 
 class ZenControl:
     def __init__(
@@ -125,6 +140,7 @@ class ZenControl:
         self._event_task: asyncio.Task[None] | None = None
         self._disconnect_notified = False
         self._discovery_lease: Lease | None = None
+        self._start_controllers: list[ZenController] | None = None
         self._stopping = False
         self._supervisor_task: asyncio.Task[None] | None = None
         self._keepalive_task: asyncio.Task[None] | None = None
@@ -192,9 +208,14 @@ class ZenControl:
             return
         await self.notify_disconnect()
 
-    async def start(self) -> None:
-        """Start event monitoring; bindings survive receiver session restarts (I10)."""
+    async def start(self, *, controllers: Sequence[ZenController] | None = None) -> None:
+        """Start event monitoring; bindings survive receiver session restarts (I10).
+
+        When ``controllers`` is given, only those controllers are attached on
+        initial start (others can join later via configure_controller_events).
+        """
         self._stopping = False
+        self._start_controllers = list(controllers) if controllers is not None else None
         self._first_connected = asyncio.Event()
         self._session_restored = asyncio.Event()
         self.event_receiver.on_leases_idle = self._session_restored.set
@@ -277,11 +298,12 @@ class ZenControl:
     async def _attach_bindings(self) -> None:
         assert self._wiring is not None
         self._disconnect_notified = False
-        for ctrl in self.controllers:
+        targets = self._start_controllers if self._start_controllers is not None else self.controllers
+        for ctrl in targets:
             if self._wiring.get(ctrl) is not None:
                 continue
             await self._wiring.attach(ctrl, self._event_mode_for(ctrl))
-        if not self.controllers and self._discovery_lease is None:
+        if not targets and self._discovery_lease is None:
             self._discovery_lease = await self.event_receiver.acquire(Transport.MULTICAST)
 
     async def _on_session_restored(self) -> None:
@@ -411,7 +433,8 @@ class ZenControl:
                 raise
             if self._stopping or not self.is_event_monitoring_active():
                 continue
-            for ctrl in list(self.controllers):
+
+            async def _ping(ctrl: ZenController) -> None:
                 if self._stopping:
                     return
                 try:
@@ -424,6 +447,8 @@ class ZenControl:
                         ctrl.name,
                         err,
                     )
+
+            await asyncio.gather(*(_ping(ctrl) for ctrl in list(self.controllers)))
 
     async def _on_controller_event(self, ctrl: ZenController, ev: ZenDecodedEvent) -> None:
         await self._dispatcher.handle(ctrl, ev)
@@ -589,9 +614,9 @@ class ZenControl:
         """
         try:
             return await self._assert_controller_events(ctrl)
-        except ZenTimeoutError:
-            # Queries raise on timeout (they never return None for it), so an
-            # offline controller lands here rather than in the None branches.
+        except (ZenTimeoutError, ZenConnectionError, OSError, TimeoutError):
+            # Queries raise on timeout/connect failure (never return None for it),
+            # so an offline UDP or TCP controller lands here.
             self.logger.debug(
                 "No response from %s during event keepalive ping",
                 ctrl.name,
@@ -695,9 +720,9 @@ class ZenControl:
             numbers = await self.commands.query_profile_numbers(ctrl=ctrl)
             if numbers is None:
                 continue
-            for number in numbers:
-                profile = await self.ctx.create_profile(ctrl, number)
-                profiles.add(profile)
+            profiles.update(
+                await _gather_bounded(self.ctx.create_profile(ctrl, number) for number in numbers)
+            )
         return profiles
 
     async def switch_to_profile(self, ctrl: ZenController, profile: ZenProfile | int | str) -> bool:
@@ -723,9 +748,7 @@ class ZenControl:
         controllers = [ctrl] if ctrl else self.controllers
         for ctrl in controllers:
             addresses = await self.commands.query_group_numbers(ctrl=ctrl)
-            for address in addresses:
-                group = await self.ctx.create_group(address)
-                groups.add(group)
+            groups.update(await _gather_bounded(self.ctx.create_group(address) for address in addresses))
         return groups
 
     async def get_control_gear(self, ctrl: ZenController | None = None) -> set[ZenControlGear]:
@@ -735,33 +758,38 @@ class ZenControl:
             (6971103534836, None): "fan",   # zencontrol smart fan controller
             (6971103534829, None): "blind", # zencontrol smart blind controller
         }
+
+        async def _interview_gear(address: ZenAddress) -> ZenControlGear:
+            label, ean = await asyncio.gather(
+                self.commands.query_dali_device_label(address),
+                self.commands.query_dali_ean(address),
+            )
+            bus_unit: int | None = None
+            kind: str | None = None
+            if ean is not None:
+                kind = allowlist.get((ean, bus_unit)) or allowlist.get((ean, None))
+            if kind is None:
+                text = (label or "").casefold().strip()
+                # Blind before fan (pathological labels containing both tokens).
+                if text == "blind" or text.endswith(" blind"):
+                    kind = "blind"
+                elif text == "fan" or text.endswith(" fan"):
+                    kind = "fan"
+                else:
+                    kind = "light"
+            match kind:
+                case "fan":
+                    return await self.ctx.create_fan(address, label=label, ean=ean)
+                case "blind":
+                    return await self.ctx.create_blind(address, label=label, ean=ean)
+                case _:
+                    return await self.ctx.create_light(address, label=label, ean=ean)
+
         gear: set[ZenControlGear] = set()
         controllers = [ctrl] if ctrl else self.controllers
         for ctrl in controllers:
             addresses = await self.commands.query_control_gear_dali_addresses(ctrl=ctrl)
-            for address in addresses:
-                label = await self.commands.query_dali_device_label(address)
-                ean = await self.commands.query_dali_ean(address)
-                bus_unit: int | None = None
-                kind: str | None = None
-                if ean is not None:
-                    kind = allowlist.get((ean, bus_unit)) or allowlist.get((ean, None))
-                if kind is None:
-                    text = (label or "").casefold().strip()
-                    # Blind before fan (pathological labels containing both tokens).
-                    if text == "blind" or text.endswith(" blind"):
-                        kind = "blind"
-                    elif text == "fan" or text.endswith(" fan"):
-                        kind = "fan"
-                    else:
-                        kind = "light"
-                match kind:
-                    case "fan":
-                        gear.add(await self.ctx.create_fan(address, label=label, ean=ean))
-                    case "blind":
-                        gear.add(await self.ctx.create_blind(address, label=label, ean=ean))
-                    case _:
-                        gear.add(await self.ctx.create_light(address, label=label, ean=ean))
+            gear.update(await _gather_bounded(_interview_gear(address) for address in addresses))
         lights = {g for g in gear if isinstance(g, ZenLight)}
         _assign_light_sub_labels(lights)
         return gear
@@ -784,25 +812,38 @@ class ZenControl:
         Address-space scan results are cached per controller until clear_entity_caches()
         so repeated get_instances / filter calls share one scan.
         """
+        async def _interview_ecd_instances(group: list[ZenInstance]) -> list[ZenEcdEntity]:
+            # Instances on the same ECD share address metadata (label/serial/ean),
+            # so interview within an ECD sequentially while parallelising across ECDs.
+            found: list[ZenEcdEntity] = []
+            for instance in group:
+                match instance.type:
+                    case ZenInstanceType.PUSH_BUTTON:
+                        found.append(await self.ctx.create_button(instance))
+                    case ZenInstanceType.OCCUPANCY_SENSOR:
+                        found.append(await self.ctx.create_motion_sensor(instance))
+                    case ZenInstanceType.ABSOLUTE_INPUT:
+                        found.append(await self.ctx.create_absolute_input(instance))
+                    case _:
+                        continue
+            return found
+
         entities: set[ZenEcdEntity] = set()
         controllers = [ctrl] if ctrl else self.controllers
         for ctrl in controllers:
             instances = self._ecd_instances_by_controller.get(ctrl.name)
             if instances is None:
-                instances = []
-                for address in await self.commands.query_dali_addresses_with_instances(ctrl):
-                    instances.extend(await self.commands.query_instances_by_address(address=address))
+                addresses = await self.commands.query_dali_addresses_with_instances(ctrl)
+                pages = await _gather_bounded(
+                    self.commands.query_instances_by_address(address=address) for address in addresses
+                )
+                instances = [inst for page in pages for inst in page]
                 self._ecd_instances_by_controller[ctrl.name] = instances
+            by_ecd: dict[int, list[ZenInstance]] = {}
             for instance in instances:
-                match instance.type:
-                    case ZenInstanceType.PUSH_BUTTON:
-                        entities.add(await self.ctx.create_button(instance))
-                    case ZenInstanceType.OCCUPANCY_SENSOR:
-                        entities.add(await self.ctx.create_motion_sensor(instance))
-                    case ZenInstanceType.ABSOLUTE_INPUT:
-                        entities.add(await self.ctx.create_absolute_input(instance))
-                    case _:
-                        continue
+                by_ecd.setdefault(instance.address.number, []).append(instance)
+            for batch in await _gather_bounded(_interview_ecd_instances(group) for group in by_ecd.values()):
+                entities.update(batch)
         return entities
 
     async def get_buttons(self, ctrl: ZenController | None = None) -> set[ZenButton]:
