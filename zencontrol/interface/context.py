@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from ..api.commands import ZenCommandClient
 from ..api.models import DiscoveredController, ZenAddress, ZenInstance, mac_to_bytes
+from .const import Const
 
 if TYPE_CHECKING:
     from .entities import (
@@ -256,6 +257,21 @@ class EntityContext:
         if key not in store:
             store[key] = ZenProfile(self, ctrl, number)
         return store[key]
+
+    def profile_for_event(self, ctrl: ZenController, number: int) -> ZenProfile:
+        """Return a cached ZenProfile for an event, capping new entries per controller."""
+        from .entities import ZenProfile
+
+        key = (ctrl.name, number)
+        existing = self.registry.profiles.get(key)
+        if existing is not None:
+            return existing
+        ctrl_profiles = sum(1 for k in self.registry.profiles if k[0] == ctrl.name)
+        if ctrl_profiles >= Const.MAX_PROFILES_PER_CONTROLLER:
+            if ctrl.profile is not None and ctrl.profile.number == number:
+                return ctrl.profile
+            return ZenProfile(self, ctrl, number)
+        return self.profile(ctrl, number)
 
     def light(self, address: ZenAddress) -> ZenLight:
         from .entities import ZenLight

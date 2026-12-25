@@ -214,17 +214,17 @@ def decode_zen_event(event: ZenEvent) -> ZenDecodedEvent | None:
 
     match code:
         case ZenEventCode.BUTTON_PRESS:
-            if len(payload) != 1:
+            if len(payload) != 1 or not 0 <= payload[0] < Const.MAX_INSTANCE:
                 return None
             return ButtonPress(target=target, instance=payload[0])
 
         case ZenEventCode.BUTTON_HOLD:
-            if len(payload) != 1:
+            if len(payload) != 1 or not 0 <= payload[0] < Const.MAX_INSTANCE:
                 return None
             return ButtonHold(target=target, instance=payload[0])
 
         case ZenEventCode.ABSOLUTE_INPUT:
-            if len(payload) != 3:
+            if len(payload) != 3 or not 0 <= payload[0] < Const.MAX_INSTANCE:
                 return None
             value = (payload[1] << 8) | payload[2]
             return AbsoluteInput(target=target, instance=payload[0], value=value)
@@ -240,7 +240,7 @@ def decode_zen_event(event: ZenEvent) -> ZenDecodedEvent | None:
             return GroupLevelChange(target=target, level=payload[0])
 
         case ZenEventCode.SCENE_CHANGE:
-            if len(payload) != 2:
+            if len(payload) != 2 or not 0 <= payload[0] < Const.MAX_DALI_SCENE:
                 return None
             return SceneChange(
                 target=target,
@@ -250,7 +250,7 @@ def decode_zen_event(event: ZenEvent) -> ZenDecodedEvent | None:
 
         case ZenEventCode.IS_OCCUPIED:
             # Wire: [instance, unused] - PDF example unused byte is 0x01.
-            if len(payload) != 2:
+            if len(payload) != 2 or not 0 <= payload[0] < Const.MAX_INSTANCE:
                 return None
             return IsOccupied(target=target, instance=payload[0])
 

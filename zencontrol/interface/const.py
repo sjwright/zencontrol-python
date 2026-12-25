@@ -30,3 +30,8 @@ class Const:
     # Button / motion entity policy
     LONG_PRESS_COUNT = 2
     DEFAULT_HOLD_TIME = 60
+
+    # Defensive bounds against unauthenticated LAN event bursts
+    MAX_PROFILES_PER_CONTROLLER = 256
+    MAX_CONCURRENT_ENRICH_PROBES = 8
+    DISCOVER_ENRICH_TIMEOUT = 10.0

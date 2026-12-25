@@ -467,8 +467,13 @@ class ZenControl:
     async def enrich_discovered(self, discovered: DiscoveredController) -> DiscoveredController:
         return await self._discovery.enrich_discovered(discovered)
 
-    async def discover(self, timeout: float = 5.0) -> list[DiscoveredController]:
-        return await self._discovery.discover(timeout=timeout)
+    async def discover(
+        self,
+        timeout: float = 5.0,
+        *,
+        enrich_timeout: float = Const.DISCOVER_ENRICH_TIMEOUT,
+    ) -> list[DiscoveredController]:
+        return await self._discovery.discover(timeout=timeout, enrich_timeout=enrich_timeout)
 
     def clear_entity_caches(self) -> None:
         """Clear entity singleton registries for this ZenControl instance."""

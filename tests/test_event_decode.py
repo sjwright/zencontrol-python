@@ -216,6 +216,27 @@ def test_decode_rejects_sysvar_out_of_range_target() -> None:
     assert decode_zen_event(_event(0x07, b"\x00\x00\x00\x01\x00", target=200)) is None
 
 
+@pytest.mark.parametrize(
+    ("code", "payload"),
+    [
+        (0x00, b"\x20"),  # BUTTON_PRESS instance 32 (>= MAX_INSTANCE)
+        (0x00, b"\xff"),
+        (0x01, b"\x20"),  # BUTTON_HOLD instance 32
+        (0x02, b"\x20\x00\x01"),  # ABSOLUTE_INPUT instance 32
+        (0x06, b"\x20\x01"),  # IS_OCCUPIED instance 32
+        (0x05, b"\x10\x01"),  # SCENE_CHANGE scene 16 (>= MAX_DALI_SCENE)
+        (0x05, b"\xff\x01"),
+    ],
+)
+def test_decode_rejects_out_of_range_instance_and_scene(code: int, payload: bytes) -> None:
+    assert decode_zen_event(_event(code, payload, target=64)) is None
+
+
+def test_decode_accepts_upper_valid_instance_and_dali_scene() -> None:
+    assert decode_zen_event(_event(0x00, b"\x1f", target=64)) == ButtonPress(target=64, instance=31)
+    assert decode_zen_event(_event(0x05, b"\x0f\x01", target=64)) == SceneChange(target=64, scene=15, active=True)
+
+
 def test_all_events_excludes_deprecated_and_unused_codes() -> None:
     mask = ZenEventMask.all_events()
     assert ZenEventMask.LEVEL_CHANGE not in mask

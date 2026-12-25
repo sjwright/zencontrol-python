@@ -376,3 +376,157 @@ async def test_timeout_fails_concurrent_requests_with_zen_timeout(monkeypatch: p
         silent.close()
 
     assert [type(r) for r in results] == [ZenTimeoutError, ZenTimeoutError]
+
+
+@pytest.mark.asyncio
+async def test_relative_dali_commands_disable_udp_retries() -> None:
+    from zencontrol.api.models import ZenAddress
+    from zencontrol.api.types import ZenAddressType
+
+    protocol = ZenCommandClient()
+    ctrl = EntityContext(commands=protocol).ctrl(id=1, name="ctrl", label="Ctrl", host="127.0.0.1", port=5108)
+    addr = ZenAddress(ctrl=ctrl, type=ZenAddressType.ECG, number=0)
+
+    fake_client = MagicMock()
+    fake_client.is_connected.return_value = True
+    fake_client.send_request_with_retries = AsyncMock(return_value=ZenResponse(ZenResponseType.OK))
+    protocol.set_client(ctrl, fake_client)
+
+    for method in (
+        protocol.dali_on_step_up,
+        protocol.dali_step_down_off,
+        protocol.dali_up,
+        protocol.dali_down,
+    ):
+        fake_client.send_request_with_retries.reset_mock()
+        assert await method(addr) is True
+        assert fake_client.send_request_with_retries.await_args is not None
+        assert fake_client.send_request_with_retries.await_args.kwargs == {"retries": 0}
+
+    # Idempotent commands keep transport default retries.
+    fake_client.send_request_with_retries.reset_mock()
+    assert await protocol.dali_recall_max(addr) is True
+    assert fake_client.send_request_with_retries.await_args is not None
+    assert fake_client.send_request_with_retries.await_args.kwargs == {}
+
+
+@pytest.mark.asyncio
+async def test_relative_command_udp_single_send_queue_retry_and_sibling_survival(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """retries=0 sends once on timeout, keeps QUEUE_FAILURE retries, and preserves siblings."""
+    from functools import reduce
+    from operator import xor
+    from zencontrol.api.commands import CMD
+    from zencontrol.api.models import ZenAddress
+    from zencontrol.api.types import ZenAddressType
+    from zencontrol.io.const import ClientConst
+
+    monkeypatch.setattr(ClientConst, "DEFAULT_TIMEOUT", 0.05)
+    monkeypatch.setattr(ClientConst, "QUEUE_FAILURE_BASE_DELAY", 0.0)
+
+    def reply(seq: int, kind: ZenResponseType, data: bytes = b"") -> bytes:
+        body = bytes([kind, seq, len(data)]) + data
+        return body + bytes([reduce(xor, body, 0)])
+
+    protocol = ZenCommandClient()
+    ctrl = EntityContext(commands=protocol).ctrl(id=1, name="ctrl", label="Ctrl", host="127.0.0.1", port=5108)
+    addr = ZenAddress(ctrl=ctrl, type=ZenAddressType.ECG, number=0)
+
+    client = ZenClient(("127.0.0.1", 5108))
+    sent_q: asyncio.Queue[bytes] = asyncio.Queue()
+    sent_all: list[bytes] = []
+
+    def record_send(pkt: bytes) -> None:
+        sent_all.append(pkt)
+        sent_q.put_nowait(pkt)
+
+    transport = MagicMock()
+    transport.is_closing.return_value = False
+    transport.sendto.side_effect = record_send
+    client._transport = transport
+    protocol.set_client(ctrl, client)
+
+    # 1. QUEUE_FAILURE still retries even with retries=0.
+    queue_task = asyncio.create_task(protocol.dali_up(addr))
+    pkt1 = await asyncio.wait_for(sent_q.get(), 1.0)
+    client._receive_response(reply(pkt1[1], ZenResponseType.ERROR, bytes([ClientConst.QUEUE_FAILURE])), client.server)
+    pkt2 = await asyncio.wait_for(sent_q.get(), 1.0)
+    client._receive_response(reply(pkt2[1], ZenResponseType.OK), client.server)
+    assert await queue_task is True
+
+    # 2. Lost dali_up datagram sends only once and does NOT kill a concurrent dali_off.
+    sent_all.clear()
+    up_task = asyncio.create_task(protocol.dali_up(addr))
+    up_pkt = await asyncio.wait_for(sent_q.get(), 1.0)
+    assert up_pkt[2] == CMD.DALI_UP
+    off_task = asyncio.create_task(protocol.dali_off(addr))
+    off_pkt = await asyncio.wait_for(sent_q.get(), 1.0)
+    assert off_pkt[2] == CMD.DALI_OFF
+
+    with pytest.raises(ZenTimeoutError):
+        await up_task
+
+    # Only one DALI_UP datagram was sent, and the shared client is still connected for dali_off.
+    assert [pkt[2] for pkt in sent_all].count(CMD.DALI_UP) == 1
+    assert protocol.client_for(ctrl) is client
+    assert client.is_connected()
+
+    client._receive_response(reply(off_pkt[1], ZenResponseType.OK), client.server)
+    assert await off_task is True
+    await protocol.aclose()
+
+
+@pytest.mark.asyncio
+async def test_ensure_client_releases_lock_under_contention_and_cancellation() -> None:
+    protocol = ZenCommandClient()
+    ctrl = EntityContext(commands=protocol).ctrl(id=1, name="temp", label="Temp", host="127.0.0.1", port=5108)
+    client = MagicMock()
+    client.is_connected.return_value = True
+
+    started = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def gated_create(*args: object, **kwargs: object) -> MagicMock:
+        started.set()
+        await gate.wait()
+        return client
+
+    with patch("zencontrol.api.commands.ZenClient.create", new=AsyncMock(side_effect=gated_create)):
+        t1 = asyncio.create_task(protocol._ensure_client(ctrl))
+        await started.wait()
+        t2 = asyncio.create_task(protocol._ensure_client(ctrl))
+        t3 = asyncio.create_task(protocol._ensure_client(ctrl))
+        await asyncio.sleep(0)
+        t3.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t3
+        gate.set()
+        r1, r2 = await asyncio.gather(t1, t2)
+
+    assert r1 is client and r2 is client
+    assert protocol._client_locks == {}
+    assert protocol._client_lock_waiters == {}
+
+
+@pytest.mark.asyncio
+async def test_query_scene_levels_pads_short_response() -> None:
+    from zencontrol.api.const import Const as ApiConst
+    from zencontrol.api.models import ZenAddress
+    from zencontrol.api.types import ZenAddressType
+
+    protocol = ZenCommandClient()
+    ctrl = EntityContext(commands=protocol).ctrl(id=1, name="ctrl", label="Ctrl", host="127.0.0.1", port=5108)
+    addr = ZenAddress(ctrl=ctrl, type=ZenAddressType.ECG, number=0)
+
+    fake_client = MagicMock()
+    fake_client.is_connected.return_value = True
+    fake_client.send_request_with_retries = AsyncMock(
+        return_value=ZenResponse(ZenResponseType.ANSWER, data=bytes([100, 255, 50]))
+    )
+    protocol.set_client(ctrl, fake_client)
+
+    levels = await protocol.query_scene_levels_by_address(addr)
+    assert len(levels) == ApiConst.MAX_SCENE
+    assert levels[:3] == [100, None, 50]
+    assert levels[3:] == [None] * (ApiConst.MAX_SCENE - 3)

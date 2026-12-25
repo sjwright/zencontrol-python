@@ -79,8 +79,9 @@ async def _group_scene_labels(commands: ZenCommandClient, address: ZenAddress) -
     """Scene labels for a group, with generic names when the controller has none."""
     scenes: list[str | None] = [None] * ApiConst.MAX_SCENE
     for scene in await commands.query_scene_numbers_for_group(address):
-        label = await commands.query_scene_label_for_group(address, scene)
-        scenes[scene] = _or_scene_label(label, scene)
+        if 0 <= scene < ApiConst.MAX_SCENE:
+            label = await commands.query_scene_label_for_group(address, scene)
+            scenes[scene] = _or_scene_label(label, scene)
     return scenes
 
 # ============================
@@ -150,7 +151,7 @@ class ZenController(SuperZenController):
         await self._handle_event(profile=current_profile)
     async def _handle_event(self, profile: int | None = None) -> None:
         if profile is not None:
-            self.profile = self.ctx.profile(self, profile)
+            self.profile = self.ctx.profile_for_event(self, profile)
             cb = self.ctx.callbacks.profile_change
             if callable(cb):
                 await cb(profile=self.profile)
@@ -234,7 +235,7 @@ class ZenControlGear:
         self.label = data.get("label")
         if "scene_levels" in data:
             levels = data.get("scene_levels")
-            self._scene_levels = list(levels if levels is not None else [None] * ApiConst.MAX_SCENE)
+            self._scene_levels = list(levels[:ApiConst.MAX_SCENE]) if levels is not None else [None] * ApiConst.MAX_SCENE
             if len(self._scene_levels) < ApiConst.MAX_SCENE:
                 self._scene_levels.extend([None] * (ApiConst.MAX_SCENE - len(self._scene_levels)))
 
@@ -287,9 +288,11 @@ class ZenControlGear:
 
     async def _handle_scene_changed(self, scene: int, active: bool, cascaded_from: ZenGroup | None = None) -> None:
         if active:
+            if not 0 <= scene < ApiConst.MAX_DALI_SCENE:
+                return
             self.scene = scene
-            scene_level = self._scene_levels[scene]
-            scene_colour = self._scene_colours[scene]
+            scene_level = self._scene_levels[scene] if scene < len(self._scene_levels) else None
+            scene_colour = self._scene_colours[scene] if scene < len(self._scene_colours) else None
             if scene_level is not None and scene_level != self.level:
                 self.level = scene_level
             if scene_colour is not None and scene_colour != self.colour:
@@ -440,10 +443,17 @@ class ZenLight(ZenControlGear):
             self.cgtype = _cgtypes_from_data(list(loaded.get("cgtype", [])))
             self.features.update(loaded.get("features", {}))
             self.properties.update(loaded.get("properties", {}))
-            self._scene_colours = [
-                colour_from_bytes(bytes(raw)) if raw is not None else None
-                for raw in loaded.get("scene_colours", [])
-            ]
+            raw_colours = loaded.get("scene_colours")
+            if raw_colours is not None:
+                colours = [
+                    colour_from_bytes(bytes(raw)) if raw is not None else None
+                    for raw in raw_colours[:ApiConst.MAX_SCENE]
+                ]
+                if len(colours) < ApiConst.MAX_SCENE:
+                    colours.extend([None] * (ApiConst.MAX_SCENE - len(colours)))
+                self._scene_colours = colours
+            else:
+                self._scene_colours = [None] * ApiConst.MAX_SCENE
             membership = [
                 ZenAddress(ctrl=self.address.ctrl, type=ZenAddressType.GROUP, number=group["number"])
                 for group in loaded.get("group_membership", [])
@@ -853,7 +863,14 @@ class ZenGroup(ZenControlGear):
         try:
             loaded = _loads_interview_data(data)
             self._interview_hydrate_parent(loaded)
-            self._scene_labels = list(loaded.get("scene_labels", []))
+            raw_labels = loaded.get("scene_labels")
+            if raw_labels is not None:
+                labels = list(raw_labels[:ApiConst.MAX_SCENE])
+                if len(labels) < ApiConst.MAX_SCENE:
+                    labels.extend([None] * (ApiConst.MAX_SCENE - len(labels)))
+                self._scene_labels = labels
+            else:
+                self._scene_labels = [None] * ApiConst.MAX_SCENE
             return True
         except Exception:  # pylint: disable=broad-exception-caught
             return False
@@ -872,7 +889,9 @@ class ZenGroup(ZenControlGear):
         return False
     def get_scene_label_from_number(self, number: int) -> str | None:
         # return label at index number in self._scene_labels
-        return self._scene_labels[number]
+        if 0 <= number < len(self._scene_labels):
+            return self._scene_labels[number]
+        return None
     def get_scene_labels(self, exclude_none: bool = False) -> list[str | None]:
         if exclude_none:
             return [label for label in self._scene_labels if label is not None]

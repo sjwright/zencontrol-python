@@ -71,6 +71,7 @@ class ZenTcpClient:
         self._writer: asyncio.StreamWriter | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._pending: dict[int, tuple[asyncio.Future[ZenResponse], ZenRequest]] = {}
+        self._in_flight: int = 0
         self._next_seq: int = 0
         self._closed = False
         self._lock = asyncio.Lock()
@@ -209,30 +210,34 @@ class ZenTcpClient:
         queue_retries: int = ClientConst.QUEUE_FAILURE_RETRIES,
     ) -> ZenResponse:
         """Like send_request, but retries on TPI QUEUE_FAILURE with backoff."""
-        response: ZenResponse | None = None
-        for attempt in range(queue_retries + 1):
-            response = await self.send_request(req, timeout=timeout, retries=retries)
-            if (
-                response.response_type == ZenResponseType.ERROR
-                and response.data
-                and response.data[0] == ClientConst.QUEUE_FAILURE
-                and attempt < queue_retries
-            ):
-                delay = ClientConst.QUEUE_FAILURE_BASE_DELAY * (2**attempt)
-                self.logger.debug(
-                    "QUEUE_FAILURE from %s:%s, retry %d/%d in %.0fms",
-                    self.server[0],
-                    self.server[1],
-                    attempt + 1,
-                    queue_retries,
-                    delay * 1000,
-                )
-                await asyncio.sleep(delay)
-                continue
-            break
-        assert response is not None
-        self._maybe_print_traffic(response)
-        return response
+        self._in_flight += 1
+        try:
+            response: ZenResponse | None = None
+            for attempt in range(queue_retries + 1):
+                response = await self.send_request(req, timeout=timeout, retries=retries)
+                if (
+                    response.response_type == ZenResponseType.ERROR
+                    and response.data
+                    and response.data[0] == ClientConst.QUEUE_FAILURE
+                    and attempt < queue_retries
+                ):
+                    delay = ClientConst.QUEUE_FAILURE_BASE_DELAY * (2**attempt)
+                    self.logger.debug(
+                        "QUEUE_FAILURE from %s:%s, retry %d/%d in %.0fms",
+                        self.server[0],
+                        self.server[1],
+                        attempt + 1,
+                        queue_retries,
+                        delay * 1000,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                break
+            assert response is not None
+            self._maybe_print_traffic(response)
+            return response
+        finally:
+            self._in_flight -= 1
 
     def _maybe_print_traffic(self, response: ZenResponse) -> None:
         req = response.request
@@ -363,6 +368,10 @@ class ZenTcpClient:
             and self._reader_task is not None
             and not self._reader_task.done()
         )
+
+    def has_pending(self) -> bool:
+        """True when at least one request is awaiting a reply or retrying backoff."""
+        return bool(self._pending) or self._in_flight > 0
 
     async def close(self) -> None:
         """Close the client. Idempotent; pending requests resolve as TIMEOUT."""

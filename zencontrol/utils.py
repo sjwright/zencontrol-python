@@ -18,6 +18,27 @@ def is_ipv4_address(host: str) -> bool:
         return False
 
 
+def is_discoverable_ip(host: str) -> bool:
+    """True for a local/private unicast or loopback IP literal safe to probe.
+
+    Excludes global/public, multicast, unspecified, and reserved addresses so
+    unauthenticated multicast events cannot trigger outbound label probes to
+    external or non-unicast targets.
+    """
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if ip.is_loopback:
+        return True
+    return not (
+        ip.is_global
+        or ip.is_multicast
+        or ip.is_unspecified
+        or ip.is_reserved
+    )
+
+
 def resolve_host_sync(host: str) -> str:
     """Resolve host to an IPv4 address. Safe to call from an executor.
 

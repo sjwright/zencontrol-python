@@ -193,7 +193,9 @@ class ZenCommandClient:
         self._clients: dict[str, ZenClient | ZenTcpClient] = {}
         # Per-controller creation lock. Client creation awaits, so without it
         # concurrent first sends each create a client and all but one leak.
+        # Refcounted so temporary discovery controllers do not leak locks.
         self._client_locks: dict[str, asyncio.Lock] = {}
+        self._client_lock_waiters: dict[str, int] = {}
         # When set, _send_packet appends wall-clock msec per TPI command name.
         self._api_timings: dict[str, list[float]] | None = None
 
@@ -279,31 +281,45 @@ class ZenCommandClient:
 
     async def _ensure_client(self, ctrl: ControllerRef) -> ZenClient | ZenTcpClient:
         """Return a connected command client, creating or replacing it if needed."""
-        async with self._client_locks.setdefault(ctrl.name, asyncio.Lock()):
-            client = self._clients.get(ctrl.name)
-            if client is not None and client.is_connected():
+        lock = self._client_locks.get(ctrl.name)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._client_locks[ctrl.name] = lock
+        self._client_lock_waiters[ctrl.name] = self._client_lock_waiters.get(ctrl.name, 0) + 1
+        try:
+            async with lock:
+                client = self._clients.get(ctrl.name)
+                if client is not None and client.is_connected():
+                    return client
+                if client is not None:
+                    await self._invalidate_client(ctrl)
+                # Fresh lookup (off the event loop) so a controller whose hostname now
+                # resolves to a different address is found after a timeout.
+                ip = await resolve_host(ctrl.host)
+                ctrl.set_resolved_ip(ip)
+                # Bool until IO: pick ZenTcpClient vs ZenClient here.
+                if ctrl.tcp:
+                    client = await ZenTcpClient.create(
+                        (ip, ctrl.port),
+                        logger=self.logger,
+                        print_traffic=self.print_traffic,
+                    )
+                else:
+                    client = await ZenClient.create(
+                        (ip, ctrl.port),
+                        logger=self.logger,
+                        print_traffic=self.print_traffic,
+                    )
+                self._clients[ctrl.name] = client
                 return client
-            if client is not None:
-                await self._invalidate_client(ctrl)
-            # Fresh lookup (off the event loop) so a controller whose hostname now
-            # resolves to a different address is found after a timeout.
-            ip = await resolve_host(ctrl.host)
-            ctrl.set_resolved_ip(ip)
-            # Bool until IO: pick ZenTcpClient vs ZenClient here.
-            if ctrl.tcp:
-                client = await ZenTcpClient.create(
-                    (ip, ctrl.port),
-                    logger=self.logger,
-                    print_traffic=self.print_traffic,
-                )
+        finally:
+            remaining = self._client_lock_waiters.get(ctrl.name, 1) - 1
+            if remaining <= 0:
+                self._client_lock_waiters.pop(ctrl.name, None)
+                if self._client_locks.get(ctrl.name) is lock:
+                    self._client_locks.pop(ctrl.name, None)
             else:
-                client = await ZenClient.create(
-                    (ip, ctrl.port),
-                    logger=self.logger,
-                    print_traffic=self.print_traffic,
-                )
-            self._clients[ctrl.name] = client
-            return client
+                self._client_lock_waiters[ctrl.name] = remaining
 
     async def _invalidate_client(self, ctrl: ControllerRef, client: ZenClient | ZenTcpClient | None = None) -> None:
         """Close and drop the controller's client so the next send recreates it.
@@ -324,10 +340,18 @@ class ZenCommandClient:
     # PACKET SENDING
     # ============================
 
-    async def _send_basic(self, ctrl: ControllerRef, command: int, address: int = 0x00, data: list[int] | None = None) -> ZenResponse:
+    async def _send_basic(
+        self,
+        ctrl: ControllerRef,
+        command: int,
+        address: int = 0x00,
+        data: list[int] | None = None,
+        *,
+        retries: int | None = None,
+    ) -> ZenResponse:
         """Send a BASIC request. Returns the raw ZenResponse."""
         request = ZenRequest(command=command, data=[address] + (data or []), request_type=ZenRequestType.BASIC)
-        response = await self._send_packet(ctrl, request)
+        response = await self._send_packet(ctrl, request, retries=retries)
         if response.response_type not in (ZenResponseType.OK, ZenResponseType.ANSWER, ZenResponseType.NO_ANSWER):
             self._log_soft_failure(response)
         return response
@@ -348,11 +372,20 @@ class ZenCommandClient:
         request = ZenRequest(command=command, data=data, request_type=ZenRequestType.DYNAMIC)
         return await self._send_packet(ctrl, request)
 
-    async def _send_packet(self, ctrl: ControllerRef, request: ZenRequest) -> ZenResponse:
+    async def _send_packet(
+        self,
+        ctrl: ControllerRef,
+        request: ZenRequest,
+        *,
+        retries: int | None = None,
+    ) -> ZenResponse:
         client = await self._ensure_client(ctrl)
         t0 = time.perf_counter()
         try:
-            response = await client.send_request_with_retries(request)
+            if retries is None:
+                response = await client.send_request_with_retries(request)
+            else:
+                response = await client.send_request_with_retries(request, retries=retries)
         finally:
             elapsed_ms = (time.perf_counter() - t0) * 1000  # all attempts, not just the last
             self._record_api_timing(request.command, elapsed_ms)
@@ -360,7 +393,13 @@ class ZenCommandClient:
             # Closing makes the next send re-resolve the host. Other requests still
             # in flight on this client resolve as TIMEOUT too, so they also raise
             # ZenTimeoutError below rather than some other exception.
-            await self._invalidate_client(ctrl, client)
+            # However, a single-attempt (retries=0) non-idempotent command can time
+            # out from one lost datagram: do not tear down the shared client while
+            # other requests are still pending on it.
+            has_pending = getattr(client, "has_pending", None)
+            other_pending = callable(has_pending) and bool(has_pending())
+            if retries != 0 or not other_pending:
+                await self._invalidate_client(ctrl, client)
             raise ZenTimeoutError(f"No response from {ctrl.host}:{ctrl.port} after {elapsed_ms:.0f}ms")
         return response
 
@@ -749,7 +788,10 @@ class ZenCommandClient:
         """
         response = self._response_to_list_or_none(await self._send_basic(address.ctrl, CMD.QUERY_SCENE_LEVELS_BY_ADDRESS, address.ecg()))
         if response:
-            return [None if x == 255 else x for x in response[:Const.MAX_SCENE]]
+            levels: list[int | None] = [None if x == 255 else x for x in response[:Const.MAX_SCENE]]
+            if len(levels) < Const.MAX_SCENE:
+                levels.extend([None] * (Const.MAX_SCENE - len(levels)))
+            return levels
         return [None] * Const.MAX_SCENE
     
     async def query_colour_scene_membership_by_address(self, address: ZenAddress) -> list[int]:
@@ -866,7 +908,8 @@ class ZenCommandClient:
         numbers = await self.query_scene_numbers_for_group(address)
         if numbers:
             for scene in numbers:
-                scenes[scene] = await self.query_scene_label_for_group(address, scene)
+                if 0 <= scene < Const.MAX_SCENE:
+                    scenes[scene] = await self.query_scene_label_for_group(address, scene)
         return scenes
     
     async def query_controller_version_number(self, ctrl: ControllerRef) -> str | None:
@@ -900,7 +943,7 @@ class ZenCommandClient:
     
     async def dali_scene(self, address: ZenAddress, scene: int) -> bool | None:
         """Send RECALL SCENE (0-11) to an address (ECG or group or broadcast). Returns True if acknowledged, else False."""
-        if not 0 <= scene < Const.MAX_SCENE: raise ValueError(f"Scene number must be between 0 and {Const.MAX_SCENE}, got {scene}")
+        if not 0 <= scene < Const.MAX_SCENE: raise ValueError(f"Scene number must be between 0 and {Const.MAX_SCENE - 1}, got {scene}")
         return self._response_ok_no_none(await self._send_basic(address.ctrl, CMD.DALI_SCENE, address.ecg_or_group_or_broadcast(), [0x00, 0x00, scene]))
     
     async def dali_arc_level(self, address: ZenAddress, level: int) -> bool | None:
@@ -910,19 +953,20 @@ class ZenCommandClient:
 
     async def dali_on_step_up(self, address: ZenAddress) -> bool | None:
         """Send ON AND STEP UP to an address (ECG or group or broadcast). If a device is off, it will turn it on. If a device is on, it will step up. No fade."""
-        return self._response_ok_no_none(await self._send_basic(address.ctrl, CMD.DALI_ON_STEP_UP, address.ecg_or_group_or_broadcast()))
+        # Non-idempotent relative command: disable UDP timeout retransmits (QUEUE_FAILURE retries remain).
+        return self._response_ok_no_none(await self._send_basic(address.ctrl, CMD.DALI_ON_STEP_UP, address.ecg_or_group_or_broadcast(), retries=0))
     
     async def dali_step_down_off(self, address: ZenAddress) -> bool | None:
         """Send STEP DOWN AND OFF to an address (ECG or group or broadcast). If a device is at min, it will turn off. If a device isn't yet at min, it will step down. No fade."""
-        return self._response_ok_no_none(await self._send_basic(address.ctrl, CMD.DALI_STEP_DOWN_OFF, address.ecg_or_group_or_broadcast()))
+        return self._response_ok_no_none(await self._send_basic(address.ctrl, CMD.DALI_STEP_DOWN_OFF, address.ecg_or_group_or_broadcast(), retries=0))
 
     async def dali_up(self, address: ZenAddress) -> bool | None:
         """Send DALI UP to an address (ECG or group or broadcast). Will fade to the new level. Returns True if acknowledged, else False."""
-        return self._response_ok_no_none(await self._send_basic(address.ctrl, CMD.DALI_UP, address.ecg_or_group_or_broadcast()))
+        return self._response_ok_no_none(await self._send_basic(address.ctrl, CMD.DALI_UP, address.ecg_or_group_or_broadcast(), retries=0))
 
     async def dali_down(self, address: ZenAddress) -> bool | None:
         """Send DALI DOWN to an address (ECG or group or broadcast). Will fade to the new level. Returns True if acknowledged, else False."""
-        return self._response_ok_no_none(await self._send_basic(address.ctrl, CMD.DALI_DOWN, address.ecg_or_group_or_broadcast()))
+        return self._response_ok_no_none(await self._send_basic(address.ctrl, CMD.DALI_DOWN, address.ecg_or_group_or_broadcast(), retries=0))
     
     async def dali_recall_max(self, address: ZenAddress) -> bool | None:
         """Send RECALL MAX to an address (ECG or group or broadcast). No fade. Returns True if acknowledged, else False."""

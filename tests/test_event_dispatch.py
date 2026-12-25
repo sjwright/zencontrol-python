@@ -181,3 +181,103 @@ async def test_dispatch_drops_unused_and_deprecated_event_kinds() -> None:
     await zen._dispatcher.dispatch(ctrl, GroupOccupied(target=64, occupied=True))
     assert light.level == 10
     assert called is False
+
+
+@pytest.mark.asyncio
+async def test_scene_bounds_and_hydration_padding() -> None:
+    from zencontrol import ZenAddress
+    from zencontrol.api.const import Const as ApiConst
+    from zencontrol.api.event_decode import SceneChange
+    from zencontrol.interface.entities import _group_scene_labels
+
+    zen = ZenControl()
+    ctrl = zen.add_controller(id=1, name="house", label="House", host="127.0.0.1", mac="02:00:00:00:00:01")
+    light = zen.ctx.light(ZenAddress(ctrl=ctrl, type=ZenAddressType.ECG, number=1))
+    group = zen.ctx.group(ZenAddress(ctrl=ctrl, type=ZenAddressType.GROUP, number=2))
+
+    # Hydrating with missing/short, explicit None, and oversized scene lists must normalize to MAX_SCENE.
+    assert light.interview_hydrate({"label": "Lamp", "scene_levels": [100], "scene_colours": []}) is True
+    assert len(light._scene_levels) == ApiConst.MAX_SCENE
+    assert len(light._scene_colours) == ApiConst.MAX_SCENE
+
+    assert light.interview_hydrate({"label": "Lamp", "scene_levels": None, "scene_colours": None}) is True
+    assert light._scene_levels == [None] * ApiConst.MAX_SCENE
+    assert light._scene_colours == [None] * ApiConst.MAX_SCENE
+
+    assert light.interview_hydrate({"label": "Lamp", "scene_levels": list(range(20)), "scene_colours": [None] * 20}) is True
+    assert len(light._scene_levels) == ApiConst.MAX_SCENE
+    assert light._scene_levels[0] == 0
+    assert len(light._scene_colours) == ApiConst.MAX_SCENE
+
+    assert light.interview_hydrate({"label": "Lamp", "scene_levels": [100]}) is True
+    assert light._scene_colours == [None] * ApiConst.MAX_SCENE
+
+    assert group.interview_hydrate({"label": "Room", "scene_labels": ["Day"]}) is True
+    assert len(group._scene_labels) == ApiConst.MAX_SCENE
+    assert group.interview_hydrate({"label": "Room", "scene_labels": [f"S{i}" for i in range(20)]}) is True
+    assert len(group._scene_labels) == ApiConst.MAX_SCENE
+    assert group.interview_hydrate({"label": "Room", "scene_labels": ["Day"]}) is True
+
+    # Group scene cascade for DALI scene 14 must not raise on group or member lights.
+    light._apply_group_membership([group.address])
+    await zen._dispatcher.dispatch(ctrl, SceneChange(target=64 + group.address.number, scene=14, active=True))
+    assert group.scene == 14
+    assert light.scene == 14
+
+    # DALI scenes 12..15 do not raise IndexError; out-of-range (>=16) is ignored.
+    await zen._dispatcher.dispatch(ctrl, SceneChange(target=1, scene=0, active=True))
+    assert light.scene == 0
+    assert light.level == 100
+
+    await zen._dispatcher.dispatch(ctrl, SceneChange(target=1, scene=14, active=True))
+    assert light.scene == 14
+
+    await light._handle_scene_changed(255, active=True)
+    assert light.scene == 14
+
+    assert group.get_scene_label_from_number(0) == "Day"
+    assert group.get_scene_label_from_number(14) is None
+    assert group.get_scene_label_from_number(-1) is None
+
+    # Controller reporting DALI scenes 12..15 in group bitmap must not crash discovery.
+    zen.commands.query_scene_numbers_for_group = AsyncMock(return_value=[0, 12, 15])  # type: ignore[method-assign]
+    zen.commands.query_scene_label_for_group = AsyncMock(return_value="Morning")  # type: ignore[method-assign]
+    labels = await _group_scene_labels(zen.commands, group.address)
+    assert labels[0] == "Morning"
+    assert len(labels) == ApiConst.MAX_SCENE
+    zen.commands.query_scene_label_for_group.assert_awaited_once_with(group.address, 0)
+
+    scenes = await zen.commands.query_scenes_for_group(group.address)
+    assert scenes[0] == "Morning"
+    assert len(scenes) == ApiConst.MAX_SCENE
+
+
+@pytest.mark.asyncio
+async def test_profile_event_flood_is_capped_per_controller() -> None:
+    from zencontrol.api.event_decode import ProfileChange
+    from zencontrol.interface.const import Const
+
+    zen = ZenControl()
+    ctrl_a = zen.add_controller(id=1, name="house", label="House", host="127.0.0.1", mac="02:00:00:00:00:01")
+    ctrl_b = zen.add_controller(id=2, name="annex", label="Annex", host="127.0.0.1", mac="02:00:00:00:00:02")
+    for number in range(Const.MAX_PROFILES_PER_CONTROLLER + 20):
+        await zen._dispatcher.dispatch(ctrl_a, ProfileChange(profile=number))
+
+    assert len(zen.ctx.registry.profiles) == Const.MAX_PROFILES_PER_CONTROLLER
+    assert ctrl_a.profile is not None
+    overflow_profile = ctrl_a.profile
+    assert overflow_profile.number == Const.MAX_PROFILES_PER_CONTROLLER + 19
+
+    # Repeated overflow event for the same number reuses ctrl.profile without allocating.
+    await zen._dispatcher.dispatch(ctrl_a, ProfileChange(profile=overflow_profile.number))
+    assert ctrl_a.profile is overflow_profile
+
+    # Already-cached profile is still returned after saturation.
+    cached_zero = zen.ctx.profile(ctrl_a, 0)
+    await zen._dispatcher.dispatch(ctrl_a, ProfileChange(profile=0))
+    assert ctrl_a.profile is cached_zero
+
+    # Second controller has an independent cap.
+    await zen._dispatcher.dispatch(ctrl_b, ProfileChange(profile=7))
+    assert ctrl_b.profile is zen.ctx.profile(ctrl_b, 7)
+    assert len(zen.ctx.registry.profiles) == Const.MAX_PROFILES_PER_CONTROLLER + 1

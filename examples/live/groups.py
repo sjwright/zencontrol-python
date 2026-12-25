@@ -10,6 +10,7 @@ import asyncio
 import yaml
 from pathlib import Path
 from zencontrol.api import ZenCommandClient
+from zencontrol.api.const import Const as ApiConst
 from zencontrol.interface import EntityContext
 
 async def main():
@@ -41,8 +42,9 @@ async def main():
                 print(f"    scenes: {scenes}")
 
                 for scene in scenes:
-                    label = await tpi.query_scene_label_for_group(address, scene)
-                    print(f"    Group {address.number} scene {scene} label: {label}")
+                    if 0 <= scene < ApiConst.MAX_SCENE:
+                        label = await tpi.query_scene_label_for_group(address, scene)
+                        print(f"    Group {address.number} scene {scene} label: {label}")
 
             gear = await tpi.query_control_gear_dali_addresses(ctrl)
             print(f"Gear")
